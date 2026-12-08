@@ -16,66 +16,81 @@ const VideoPlayer = ({
     const videoRef = useRef(null);
     const playerRef = useRef(null);
     const containerRef = useRef(null);
-    const [isPlaying, setIsPlaying] = useState(false);
+    const lastSeekTimeRef = useRef(0);
+
+    const isPlaying = playingState === 'playing';
     const [volume, setVolume] = useState(1);
     const [isMuted, setIsMuted] = useState(!isBroadcaster);
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
+    const [isReady, setIsReady] = useState(false);
+    const [isBuffering, setIsBuffering] = useState(false);
 
-    const isOnlineVideo = videoUrl && (videoUrl.includes('youtube.com') || videoUrl.includes('youtu.be') || videoUrl.includes('twitch.tv') || videoUrl.includes('vimeo.com') || videoUrl.includes('facebook.com') || videoUrl.includes('dailymotion.com'));
+    const isOnlineVideo = Boolean(videoUrl && (
+        videoUrl.includes('youtube.com') || 
+        videoUrl.includes('youtu.be') || 
+        videoUrl.includes('twitch.tv') || 
+        videoUrl.includes('vimeo.com') || 
+        videoUrl.includes('facebook.com') || 
+        videoUrl.includes('dailymotion.com') ||
+        videoUrl.includes('soundcloud.com')
+    ));
 
-    // Sync remote state for Online Vid (ReactPlayer)
+    // Reset ready state on new video URL
     useEffect(() => {
-        if (isBroadcaster || !isOnlineVideo) return;
-        setIsPlaying(playingState === 'playing');
-    }, [playingState, isOnlineVideo, isBroadcaster]);
+        setIsReady(false);
+        setIsBuffering(false);
+    }, [videoUrl]);
 
+    // Sync remote timestamp for Online Video (ReactPlayer)
     useEffect(() => {
-        if (isBroadcaster || !isOnlineVideo || !playerRef.current) return;
+        if (isBroadcaster || !isOnlineVideo || !playerRef.current || !isReady || isBuffering) return;
+        // Avoid seek thrashing: don't seek again if we sought in the last 2.5 seconds
+        if (Date.now() - lastSeekTimeRef.current < 2500) return;
+
         try {
             const player = playerRef.current;
             if (typeof player.getCurrentTime === 'function') {
-                const drift = Math.abs(player.getCurrentTime() - currentTimestamp);
-                if (drift > 1.5) { 
-                    player.seekTo(currentTimestamp, 'seconds');
+                const playerTime = player.getCurrentTime();
+                if (playerTime !== null && playerTime !== undefined && !isNaN(playerTime)) {
+                    const drift = Math.abs(playerTime - currentTimestamp);
+                    // Threshold: 1.5 seconds. If drift is within 1.5s, keep playing seamlessly
+                    if (drift > 1.5) {
+                        lastSeekTimeRef.current = Date.now();
+                        player.seekTo(currentTimestamp, 'seconds');
+                    }
                 }
             }
         } catch (e) {
             console.error("ReactPlayer Sync Error", e);
         }
-    }, [currentTimestamp, isOnlineVideo, isBroadcaster]);
+    }, [currentTimestamp, isOnlineVideo, isBroadcaster, isReady, isBuffering]);
 
-    // Sync remote state for Local/WebRTC (Native Video)
+    // Sync remote state for Local File / Direct Video (Native Video)
     useEffect(() => {
-        if (!videoRef.current || isBroadcaster || isOnlineVideo) return;
+        if (!videoRef.current || isOnlineVideo) return;
 
-        if (playingState === 'playing' && videoRef.current.paused) {
-            videoRef.current.play().catch(e => console.warn('Autoplay prevented', e));
-            setIsPlaying(true);
-        } else if (playingState === 'paused' && !videoRef.current.paused) {
-            videoRef.current.pause();
-            setIsPlaying(false);
-        }
-    }, [playingState, isBroadcaster, isOnlineVideo]);
-
-    // Sync local native video with isPlaying state (Broadcaster)
-    useEffect(() => {
-        if (!videoRef.current || !isBroadcaster || isOnlineVideo) return;
         if (isPlaying && videoRef.current.paused) {
-            videoRef.current.play().catch(e => console.warn("Broadcaster play failed", e));
+            videoRef.current.play().catch(e => console.warn('Autoplay prevented', e));
         } else if (!isPlaying && !videoRef.current.paused) {
             videoRef.current.pause();
         }
-    }, [isPlaying, isBroadcaster, isOnlineVideo]);
+    }, [isPlaying, isOnlineVideo]);
 
+    // Drift correction for non-stream Native Video
     useEffect(() => {
-        if (!videoRef.current || isBroadcaster || isOnlineVideo) return;
+        // If remoteStream is active (WebRTC live media), do not seek!
+        if (!videoRef.current || isBroadcaster || isOnlineVideo || remoteStream) return;
+        if (Date.now() - lastSeekTimeRef.current < 2000) return;
+
         const drift = Math.abs(videoRef.current.currentTime - currentTimestamp);
-        if (drift > 0.5) {
+        if (drift > 1.5) {
+            lastSeekTimeRef.current = Date.now();
             videoRef.current.currentTime = currentTimestamp;
         }
-    }, [currentTimestamp, isBroadcaster, isOnlineVideo]);
+    }, [currentTimestamp, isBroadcaster, isOnlineVideo, remoteStream]);
 
+    // WebRTC remote stream binding
     useEffect(() => {
         if (!isBroadcaster && remoteStream && videoRef.current && !isOnlineVideo) {
             if (videoRef.current.srcObject !== remoteStream) {
@@ -89,24 +104,27 @@ const VideoPlayer = ({
     const handlePlayPause = () => {
         if (!isBroadcaster) return;
         
-        const nextPlaying = !isPlaying;
-        setIsPlaying(nextPlaying);
-        
-        let time = 0;
+        let time = currentTime;
         if (isOnlineVideo && playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
-            time = playerRef.current.getCurrentTime();
+            time = playerRef.current.getCurrentTime() || currentTime;
         } else if (videoRef.current) {
-            time = videoRef.current.currentTime;
+            time = videoRef.current.currentTime || currentTime;
         }
         
-        if (nextPlaying) onPlay(time);
-        else onPause(time);
+        if (isPlaying) {
+            onPause(time);
+        } else {
+            onPlay(time);
+        }
     };
 
     const handleSeek = (e) => {
         if (!isBroadcaster) return;
-        const time = (e.nativeEvent.offsetX / e.currentTarget.offsetWidth) * (duration || 0);
+        const rect = e.currentTarget.getBoundingClientRect();
+        const clickPos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const time = clickPos * (duration || 0);
         
+        lastSeekTimeRef.current = Date.now();
         if (isOnlineVideo && playerRef.current && typeof playerRef.current.seekTo === 'function') {
             playerRef.current.seekTo(time, 'seconds');
         } else if (videoRef.current) {
@@ -120,15 +138,20 @@ const VideoPlayer = ({
     const handleSkip = (amount) => {
         if (!isBroadcaster) return;
         
-        let newTime;
+        let cur = currentTime;
         if (isOnlineVideo && playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
-            newTime = playerRef.current.getCurrentTime() + amount;
+            cur = playerRef.current.getCurrentTime() || currentTime;
+        } else if (videoRef.current) {
+            cur = videoRef.current.currentTime || currentTime;
+        }
+        
+        const newTime = Math.max(0, Math.min(duration || 999999, cur + amount));
+        lastSeekTimeRef.current = Date.now();
+
+        if (isOnlineVideo && playerRef.current && typeof playerRef.current.seekTo === 'function') {
             playerRef.current.seekTo(newTime, 'seconds');
         } else if (videoRef.current) {
-            newTime = videoRef.current.currentTime + amount;
             videoRef.current.currentTime = newTime;
-        } else {
-            return;
         }
         
         setCurrentTime(newTime);
@@ -185,6 +208,9 @@ const VideoPlayer = ({
                         muted={isMuted}
                         width="100%"
                         height="100%"
+                        onReady={() => setIsReady(true)}
+                        onBuffer={() => setIsBuffering(true)}
+                        onBufferEnd={() => setIsBuffering(false)}
                         onProgress={(state) => {
                             setCurrentTime(state.playedSeconds);
                             if (isBroadcaster && onTimeUpdate) onTimeUpdate(state.playedSeconds);

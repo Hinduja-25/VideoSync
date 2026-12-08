@@ -15,18 +15,11 @@ const setupVideoSyncSockets = (io, socket) => {
     });
   });
 
-  // Heartbeat ping/pong for connection health
+  // Fast, accurate server heartbeat and uplink health check
   socket.on('ping_health', (data) => {
-    socket.to(data.roomId).emit('ping_health', { 
-        senderId: socket.id, 
-        timestamp: Date.now() 
-    });
-  });
-
-  socket.on('pong_health', (data) => {
-    io.to(data.requesterId).emit('pong_health', { 
-        timestamp: data.timestamp,
-        responderId: socket.id
+    socket.emit('pong_health', { 
+        clientTime: data?.clientTime || Date.now(), 
+        serverTime: Date.now() 
     });
   });
 

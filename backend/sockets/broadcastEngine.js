@@ -1,44 +1,26 @@
-const { createClient } = require('redis');
+// In-memory session store (per-room playback/broadcaster state)
+const sessions = new Map();
 
-// Broadcast Engine: Manages stateless room sessions and real-time syncing
-const sessions = new Map(); // Fallback for local dev if Redis is unavailable
+const getSession = async (roomId) => sessions.get(roomId);
 
-const setupBroadcastEngine = async (io, socket) => {
-    let redisClient = null;
-    
-    // Attempt Redis connection for scaling
-    if (process.env.REDIS_URL) {
-        try {
-            redisClient = createClient({ url: process.env.REDIS_URL });
-            await redisClient.connect();
-        } catch (e) {
-            console.warn("[BROADCAST] Redis connection failed, falling back to local memory.");
+const updateSession = async (roomId, data) => {
+    const current = sessions.get(roomId) || {};
+    // Strip out undefined keys so we do not erase existing fields
+    const sanitized = {};
+    for (const [key, value] of Object.entries(data)) {
+        if (value !== undefined) {
+            sanitized[key] = value;
         }
     }
+    const updated = { ...current, ...sanitized };
+    sessions.set(roomId, updated);
+    return updated;
+};
 
-    const getSession = async (roomId) => {
-        if (redisClient) {
-            const data = await redisClient.get(`session:${roomId}`);
-            return data ? JSON.parse(data) : null;
-        }
-        return sessions.get(roomId);
-    };
-
-    const updateSession = async (roomId, data) => {
-        const current = await getSession(roomId) || {};
-        const updated = { ...current, ...data };
-        if (redisClient) {
-            await redisClient.set(`session:${roomId}`, JSON.stringify(updated), { EX: 86400 });
-        } else {
-            sessions.set(roomId, updated);
-        }
-        return updated;
-    };
-
+const setupBroadcastEngine = async (io, socket) => {
     // --- WebSocket Listeners ---
 
     socket.on('join_room', async (data) => {
-        // Support both object { roomId, ... } and plain string formats
         const roomId = typeof data === 'object' ? data.roomId : data;
         const isBroadcaster = typeof data === 'object' ? data.isBroadcaster : false;
         const userId = typeof data === 'object' ? data.userId : null;
@@ -46,26 +28,37 @@ const setupBroadcastEngine = async (io, socket) => {
         socket.join(roomId);
         console.log(`[BROADCAST] User ${socket.id} joined room ${roomId} (broadcaster: ${isBroadcaster})`);
         
+        // If broadcaster joins, record authority in session first
+        if (isBroadcaster && userId) {
+            await updateSession(roomId, { 
+                broadcasterId: String(userId), 
+                broadcasterSocketId: socket.id 
+            });
+        }
+
         // Notify other users in the room
         socket.to(roomId).emit('user_joined', { userId: socket.id });
         
         // Return current state to NEW joining client (Initial Sync)
         const state = await getSession(roomId);
         
-        if (isBroadcaster && userId) {
-            await updateSession(roomId, { broadcasterId: userId, broadcasterSocketId: socket.id });
-        }
+        if (state && (state.videoUrl || state.timestamp !== undefined)) {
+            // Compute real-time elapsed position if stream is currently playing
+            let currentTimestamp = state.timestamp || 0;
+            if (state.isPlaying && state.lastUpdateServerTime) {
+                const elapsedSec = (Date.now() - state.lastUpdateServerTime) / 1000;
+                currentTimestamp += elapsedSec;
+            }
 
-        if (state) {
             socket.emit('sync_state', {
                 videoUrl: state.videoUrl,
-                timestamp: state.timestamp,
-                isPlaying: state.isPlaying,
+                timestamp: currentTimestamp,
+                isPlaying: state.isPlaying ?? false,
+                serverTime: Date.now(),
                 viewers: io.sockets.adapter.rooms.get(roomId)?.size || 0
             });
             
-            // If a broadcast is already active, tell the new joiner
-            // so they can request the WebRTC stream
+            // If a WebRTC broadcast is already active, tell the new joiner
             if (!isBroadcaster && state.broadcasterSocketId) {
                 socket.emit('broadcaster_live', { broadcasterId: state.broadcasterSocketId });
             }
@@ -79,32 +72,79 @@ const setupBroadcastEngine = async (io, socket) => {
 
     socket.on('play_video', async (data) => {
         const { roomId, timestamp, url } = data;
-        await updateSession(roomId, { isPlaying: true, timestamp, videoUrl: url });
-        socket.to(roomId).emit('play_video', { timestamp, url });
+        const update = { 
+            isPlaying: true, 
+            timestamp: Number(timestamp) || 0,
+            lastUpdateServerTime: Date.now()
+        };
+        if (url) update.videoUrl = url;
+
+        await updateSession(roomId, update);
+        socket.to(roomId).emit('play_video', { 
+            timestamp: Number(timestamp) || 0, 
+            url,
+            serverTime: Date.now()
+        });
     });
 
     socket.on('pause_video', async (data) => {
         const { roomId, timestamp } = data;
-        await updateSession(roomId, { isPlaying: false, timestamp });
-        socket.to(roomId).emit('pause_video', { timestamp });
+        await updateSession(roomId, { 
+            isPlaying: false, 
+            timestamp: Number(timestamp) || 0,
+            lastUpdateServerTime: Date.now()
+        });
+        socket.to(roomId).emit('pause_video', { 
+            timestamp: Number(timestamp) || 0,
+            serverTime: Date.now()
+        });
     });
 
     socket.on('seek_video', async (data) => {
         const { roomId, timestamp } = data;
-        await updateSession(roomId, { timestamp });
-        socket.to(roomId).emit('seek_video', { timestamp });
+        await updateSession(roomId, { 
+            timestamp: Number(timestamp) || 0,
+            lastUpdateServerTime: Date.now()
+        });
+        socket.to(roomId).emit('seek_video', { 
+            timestamp: Number(timestamp) || 0,
+            serverTime: Date.now()
+        });
     });
 
-    // 3-SECOND SYNC HEARTBEAT (Pulse)
-    // In a production environment with many rooms, this heartbeat 
-    // is usually managed by a separate worker or only for active hosts.
+    // 2-3 SECOND SYNC HEARTBEAT (Pulse)
     socket.on('sync_pulse', async (data) => {
         const { roomId, timestamp, userId } = data;
-        // Only trust the host to pulse (broadcaster check)
         const session = await getSession(roomId);
-        if (session && session.broadcasterId === userId) {
-            await updateSession(roomId, { timestamp });
-            socket.to(roomId).emit('sync_time', { serverTime: timestamp });
+        if (session && (!session.broadcasterId || String(session.broadcasterId) === String(userId))) {
+            await updateSession(roomId, { 
+                timestamp: Number(timestamp) || 0,
+                lastUpdateServerTime: Date.now()
+            });
+            socket.to(roomId).emit('sync_time', { 
+                serverTime: Number(timestamp) || 0,
+                broadcastServerTime: Date.now()
+            });
+        }
+    });
+
+    // Handle immediate authoritative sync request
+    socket.on('sync_request', async (data) => {
+        if (!data || !data.roomId) return;
+        const state = await getSession(data.roomId);
+        if (state) {
+            let currentTimestamp = state.timestamp || 0;
+            if (state.isPlaying && state.lastUpdateServerTime) {
+                const elapsedSec = (Date.now() - state.lastUpdateServerTime) / 1000;
+                currentTimestamp += elapsedSec;
+            }
+            socket.emit('sync_state', {
+                videoUrl: state.videoUrl,
+                timestamp: currentTimestamp,
+                isPlaying: state.isPlaying ?? false,
+                serverTime: Date.now(),
+                viewers: io.sockets.adapter.rooms.get(data.roomId)?.size || 0
+            });
         }
     });
 

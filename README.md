@@ -21,7 +21,7 @@ A full-stack WebRTC application for synchronized video watching with friends, fe
 ## System Architecture
 
 ### Overview
-VideoSync implements a hybrid architecture combining WebRTC peer-to-peer streaming with centralized Socket.IO signaling and state management. The system is designed for horizontal scalability using Redis as a distributed message broker.
+VideoSync implements a hybrid architecture combining WebRTC peer-to-peer streaming with centralized Socket.IO signaling and state management.
 
 ### Architecture Layers
 
@@ -61,7 +61,7 @@ The backend implements three modular socket namespaces:
 
 **c) Broadcast Engine** (`broadcastEngine.js`)
 - Stateful room session management
-- Persistent state storage (Redis or in-memory fallback)
+- In-memory room session state
 - 3-second sync pulse from broadcaster to correct drift over 300ms
 - Viewer count tracking and broadcasting
 - Initial state delivery for new joiners
@@ -73,12 +73,6 @@ The backend implements three modular socket namespaces:
 - **Event Collection**: Scheduled watch parties with invitations
 - **FriendRequest Collection**: Pending/accepted friend relationships
 - **Notification Collection**: User notifications and alerts
-
-**Redis (Distributed Cache)**
-- Session state synchronization across multiple backend instances
-- Socket.IO adapter for cross-server event broadcasting
-- Room state caching with 24-hour TTL
-- Enables horizontal scaling of the backend
 
 #### 5. Media Streaming Architecture
 **WebRTC Data Flow**:
@@ -102,21 +96,11 @@ The backend implements three modular socket namespaces:
 - Frontend: Vite dev server on port 5173
 - Backend: Node.js server on port 5000
 - MongoDB: Local instance on port 27017
-- Redis: Optional, falls back to in-memory sessions
-
-**Production Mode (Docker)**:
-- Multi-container setup via docker-compose
-- Backend service with Redis adapter for scaling
-- MongoDB container with persistent volume
-- Redis container for distributed state
-- Frontend served as static build or separate container
-- Bridge network for inter-container communication
+- Room sessions: Held in backend memory (single server instance)
 
 ### Scalability Considerations
-- **Horizontal Scaling**: Redis adapter enables multiple backend instances to share Socket.IO events
 - **Database Indexing**: MongoDB indexes on userId, roomId for fast queries
 - **WebRTC Offloading**: Video streaming bypasses server, reducing bandwidth costs
-- **Session Expiry**: Redis TTL prevents memory leaks from abandoned rooms
 - **Stateless API**: REST endpoints can be load-balanced independently
 
 ## Setup & Running Locally

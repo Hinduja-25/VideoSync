@@ -72,12 +72,17 @@ const WatchRoom = () => {
     useEffect(() => {
         const joinRoom = async () => {
             try {
+                if (!socket.connected) {
+                    socket.connect();
+                }
                 const { data } = await api.post(`/rooms/${roomId}/join`);
                 setRoomDetails(data);
-                setIsBroadcaster(data.broadcaster === user._id);
+                const broadcasterIdStr = typeof data.broadcaster === 'object' ? data.broadcaster?._id : data.broadcaster;
+                const isHost = String(broadcasterIdStr) === String(user?._id);
+                setIsBroadcaster(isHost);
                 setParticipants(data.participants || []);
                 
-                socket.emit('join_room', { roomId, isBroadcaster: data.broadcaster === user._id, userId: user._id });
+                socket.emit('join_room', { roomId, isBroadcaster: isHost, userId: user?._id });
             } catch (error) {
                 console.error("Failed to join room", error);
                 navigate('/events');
@@ -219,47 +224,52 @@ const WatchRoom = () => {
 
         socket.on('play_video', ({ timestamp, url }) => {
             if (!isBroadcaster) {
-                addLog(`Remote Play Signal at ${Math.round(timestamp || 0)}s`, 'success');
+                const safeTime = Number(timestamp) || 0;
+                addLog(`Remote Play Signal at ${Math.round(safeTime)}s`, 'success');
                 setPlayingState('playing');
-                setCurrentTimestamp(timestamp || 0);
+                setCurrentTimestamp(safeTime);
+                authoritativeTimeRef.current = safeTime;
                 if (url) setVideoUrl(url);
             }
         });
 
         socket.on('pause_video', ({ timestamp }) => {
             if (!isBroadcaster) {
-                addLog(`Remote Pause Signal at ${Math.round(timestamp)}s`, 'info');
+                const safeTime = Number(timestamp) || 0;
+                addLog(`Remote Pause Signal at ${Math.round(safeTime)}s`, 'info');
                 setPlayingState('paused');
-                setCurrentTimestamp(timestamp);
+                setCurrentTimestamp(safeTime);
+                authoritativeTimeRef.current = safeTime;
             }
         });
 
         socket.on('seek_video', ({ timestamp }) => {
             if (!isBroadcaster) {
-                addLog(`Seeking to ${Math.round(timestamp)}s`, 'info');
-                setCurrentTimestamp(timestamp);
+                const safeTime = Number(timestamp) || 0;
+                addLog(`Seeking to ${Math.round(safeTime)}s`, 'info');
+                setCurrentTimestamp(safeTime);
+                authoritativeTimeRef.current = safeTime;
             }
         });
 
         socket.on('sync_response', ({ timestamp, playingState: authoritativePlaying, videoUrl: authoritativeUrl }) => {
             if (!isBroadcaster) {
-                setCurrentTimestamp(timestamp);
-                setPlayingState(authoritativePlaying);
+                const safeTime = Number(timestamp) || 0;
+                setCurrentTimestamp(safeTime);
+                authoritativeTimeRef.current = safeTime;
+                if (authoritativePlaying) setPlayingState(authoritativePlaying);
                 if (authoritativeUrl) setVideoUrl(authoritativeUrl);
             }
         });
 
-        socket.on('ping_health', ({ senderId, timestamp }) => {
-             socket.emit('pong_health', { timestamp, requesterId: senderId });
-        });
-
-        socket.on('pong_health', ({ timestamp }) => {
-             const rt = Date.now() - timestamp;
-             // Only use socket latency for the broadcaster's own health status display
-             if (isBroadcaster) {
-                setLatency(rt);
+        socket.on('pong_health', (data) => {
+             const clientTime = data?.clientTime || data?.timestamp;
+             if (clientTime) {
+                 const rtt = Math.max(1, Date.now() - clientTime);
+                 const calculatedLatency = Math.round(rtt / 2);
+                 setLatency(calculatedLatency);
+                 setHealthStatus(calculatedLatency > 300 ? 'warning' : 'connected');
              }
-             setHealthStatus(rt > 500 ? 'warning' : 'connected');
         });
 
         socket.on('playlist_updated', (newPlaylist) => {
@@ -270,16 +280,22 @@ const WatchRoom = () => {
         // --- PRODUCTION BROADCAST SYNC EVENTS ---
         socket.on('sync_time', ({ serverTime }) => {
             if (!isBroadcaster) {
-                setCurrentTimestamp(serverTime);
+                const safeTime = Number(serverTime) || 0;
+                setCurrentTimestamp(safeTime);
+                authoritativeTimeRef.current = safeTime;
             }
         });
 
         socket.on('sync_state', (state) => {
             if (!isBroadcaster && state) {
                 if (state.videoUrl) setVideoUrl(state.videoUrl);
-                if (state.timestamp != null) setCurrentTimestamp(state.timestamp);
+                if (state.timestamp != null) {
+                    const safeTime = Number(state.timestamp) || 0;
+                    setCurrentTimestamp(safeTime);
+                    authoritativeTimeRef.current = safeTime;
+                }
                 setPlayingState(state.isPlaying ? 'playing' : 'paused');
-                addLog('Synchronized with live broadcast state.', 'success');
+                addLog(`Synchronized: ${Math.round(state.timestamp || 0)}s [${state.isPlaying ? 'PLAYING' : 'PAUSED'}]`, 'success');
             }
         });
 
@@ -298,7 +314,6 @@ const WatchRoom = () => {
             socket.off('pause_video');
             socket.off('seek_video');
             socket.off('sync_response');
-            socket.off('ping_health');
             socket.off('pong_health');
             socket.off('playlist_updated');
             socket.off('sync_time');
@@ -307,21 +322,25 @@ const WatchRoom = () => {
         };
     }, [isBroadcaster, localStream, roomId, socket]);
 
-    // 3. Authoritative Sync & Pulse (Broadcaster)
+    // 3. Heartbeat Ping & Friends fetching
     useEffect(() => {
         if (!socket) return;
-        const interval = setInterval(() => {
-            socket.emit('ping_health', { roomId });
-            if (!isBroadcaster) socket.emit('sync_request', { roomId });
-        }, 5000);
+        
+        const ping = () => {
+            if (socket.connected) {
+                socket.emit('ping_health', { roomId, clientTime: Date.now() });
+            }
+        };
+        ping();
+        const interval = setInterval(ping, 2000);
 
         // Fetch friends for inviting
         api.get('/friends').then(({ data }) => setFriends(data)).catch(e => console.log(e));
 
         return () => clearInterval(interval);
-    }, [roomId, isBroadcaster, socket]);
+    }, [roomId, socket]);
 
-    // Isolated Heartbeat Pulse (Every 3 seconds) - Doesn't depend on currentTimestamp state
+    // Isolated Heartbeat Pulse (Every 2.5 seconds) for Host Authority
     useEffect(() => {
         if (!socket || !isBroadcaster) return;
         
@@ -330,14 +349,13 @@ const WatchRoom = () => {
                 socket.emit('sync_pulse', { 
                     roomId, 
                     timestamp: authoritativeTimeRef.current, 
-                    userId: user._id 
+                    userId: user?._id 
                 });
-                addLog(`Broadcasting Pulse: ${Math.round(authoritativeTimeRef.current)}s`, 'system');
             }
-        }, 3000);
+        }, 2500);
 
         return () => clearInterval(pulseInterval);
-    }, [roomId, isBroadcaster, socket, playingState]);
+    }, [roomId, isBroadcaster, socket, playingState, user?._id]);
 
     useEffect(() => {
         if (!socket) return;
@@ -345,7 +363,7 @@ const WatchRoom = () => {
             if (isBroadcaster) {
                 socket.emit('sync_response', { 
                     requesterId: senderId, 
-                    timestamp: currentTimestamp, 
+                    timestamp: authoritativeTimeRef.current, 
                     playingState: playingState || 'paused',
                     videoUrl: videoUrl || ''
                 });
@@ -353,7 +371,7 @@ const WatchRoom = () => {
         };
         socket.on('sync_request', handleSyncRequest);
         return () => socket.off('sync_request', handleSyncRequest);
-    }, [isBroadcaster, currentTimestamp, playingState, videoUrl, socket]);
+    }, [isBroadcaster, playingState, videoUrl, socket]);
 
     // Helper: Peer Connection
     const createPeerConnection = (partnerId, stream) => {
@@ -374,10 +392,20 @@ const WatchRoom = () => {
             dc.onopen = () => {
                 const interval = setInterval(() => {
                     if (dc.readyState === 'open') {
-                        dc.send(Date.now().toString());
+                        dc.send(JSON.stringify({ type: 'ping', t: Date.now() }));
                     }
-                }, 1000);
+                }, 1500);
                 dataChannelIntervals.current[partnerId] = interval;
+            };
+
+            dc.onmessage = (e) => {
+                try {
+                    const msg = JSON.parse(e.data);
+                    if (msg.type === 'pong') {
+                        const rtt = Math.max(1, Date.now() - msg.t);
+                        setLatency(Math.round(rtt / 2));
+                    }
+                } catch (_) {}
             };
 
             dc.onclose = () => {
@@ -391,9 +419,12 @@ const WatchRoom = () => {
                 const dc = event.channel;
                 if (dc.label === 'latency') {
                     dc.onmessage = (e) => {
-                        const sentTime = parseInt(e.data);
-                        const currentLatency = Date.now() - sentTime;
-                        setLatency(currentLatency);
+                        try {
+                            const msg = JSON.parse(e.data);
+                            if (msg.type === 'ping') {
+                                dc.send(JSON.stringify({ type: 'pong', t: msg.t }));
+                            }
+                        } catch (_) {}
                     };
                 }
             };
@@ -520,6 +551,7 @@ const WatchRoom = () => {
             setVideoUrl(urlInput);
             setPlayingState('playing');
             setCurrentTimestamp(0);
+            authoritativeTimeRef.current = 0;
             socket.emit('play_video', { roomId, timestamp: 0, url: urlInput });
         } else {
             setPlaylist(prev => [...prev, { url: urlInput, id: Date.now(), addedBy: user.name }]);
@@ -547,6 +579,7 @@ const WatchRoom = () => {
         setVideoUrl(url);
         setPlayingState('playing');
         setCurrentTimestamp(0);
+        authoritativeTimeRef.current = 0;
         socket.emit('play_video', { roomId, timestamp: 0, url });
     };
 
@@ -572,7 +605,12 @@ const WatchRoom = () => {
         setPlayingState('playing');
         setCurrentTimestamp(time);
         authoritativeTimeRef.current = time;
-        socket.emit('play_video', { roomId, timestamp: time });
+        socket.emit('play_video', { roomId, timestamp: time, url: videoUrl });
+
+        const hiddenVideo = document.getElementById('broadcaster-stream-source');
+        if (hiddenVideo && hiddenVideo.paused) {
+            hiddenVideo.play().catch(console.warn);
+        }
     };
 
     const handlePause = (time) => {
@@ -580,12 +618,22 @@ const WatchRoom = () => {
         setCurrentTimestamp(time);
         authoritativeTimeRef.current = time;
         socket.emit('pause_video', { roomId, timestamp: time });
+
+        const hiddenVideo = document.getElementById('broadcaster-stream-source');
+        if (hiddenVideo && !hiddenVideo.paused) {
+            hiddenVideo.pause();
+        }
     };
 
     const handleSeek = (time) => {
         setCurrentTimestamp(time);
         authoritativeTimeRef.current = time;
         socket.emit('seek_video', { roomId, timestamp: time });
+
+        const hiddenVideo = document.getElementById('broadcaster-stream-source');
+        if (hiddenVideo) {
+            hiddenVideo.currentTime = time;
+        }
     };
 
     if (!roomDetails) {
